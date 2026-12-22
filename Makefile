@@ -1,13 +1,15 @@
-PYTHON ?= python
+PYTHON ?= python3
 OUT_DIR ?= data/normalized
 
-.PHONY: help install normalize articles merge rebuild clean-index run
+.PHONY: help install normalize articles merge rebuild clean-index test eval run
 
 help:
 	@echo "Targets:"
-	@echo "  make install      - install python deps"
+	@echo "  make install      - install runtime and ingestion dependencies"
 	@echo "  make rebuild      - normalize books+mcp, ingest articles, merge manifests/chunks"
-	@echo "  make clean-index  - remove FAISS indexes so they rebuild"
+	@echo "  make clean-index  - remove cached FAISS indexes so they rebuild"
+	@echo "  make test         - run automated unit tests"
+	@echo "  make eval         - run offline retrieval evaluation benchmark"
 	@echo "  make run          - run the Streamlit app"
 
 install:
@@ -31,7 +33,14 @@ merge:
 rebuild: normalize articles merge
 
 clean-index:
-	rm -f $(OUT_DIR)/index_books.faiss $(OUT_DIR)/index_articles.faiss
+	rm -f $(OUT_DIR)/index_books.faiss $(OUT_DIR)/index_articles.faiss \
+	      data/cache/index_books.faiss data/cache/index_articles.faiss
+
+test:
+	$(PYTHON) -m pytest -v
+
+eval:
+	$(PYTHON) evals/retrieval_eval.py --top-k 3 --min-hit-rate 0.85
 
 run:
 	streamlit run app.py

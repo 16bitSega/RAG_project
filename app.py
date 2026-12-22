@@ -1,7 +1,10 @@
 import os
 import re
 import json
+import hashlib
 import html
+import time
+import random
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -14,39 +17,109 @@ import streamlit as st
 import numpy as np
 import faiss
 import requests
+from openai import OpenAI
 from sentence_transformers import SentenceTransformer
 
 load_dotenv(Path(__file__).resolve().parent / ".env", override=True)
 
-COMPANY_NAME = "O_O.inc"
-COMPANY_EMAIL = "o.obolonsky@proton.me"
-COMPANY_PHONE = "+380953555919"
-COMPANY_ABOUT = "AI Software development company ready to collaborate and make your ideas come true"
+def get_persist_dir() -> str:
+    if os.path.isdir("/data") and os.access("/data", os.W_OK):
+        p = "/data/rag_cache"
+    else:
+        p = "data/cache"
+    os.makedirs(p, exist_ok=True)
+    return p
 
-REPO_OWNER = "16bitSega"
-REPO_NAME = "RAG_project"
+PERSIST_DIR = get_persist_dir()
 
-BOOK_CHUNKS_PATH = os.environ.get("RAG_BOOK_CHUNKS_PATH", "data/normalized/chunks_books.jsonl")
-ARTICLE_CHUNKS_PATH = os.environ.get("RAG_ARTICLE_CHUNKS_PATH", "data/normalized/chunks_articles.jsonl")
-BOOK_MANIFEST_PATH = os.environ.get("RAG_BOOK_MANIFEST_PATH", "data/normalized/manifest_books.json")
-ARTICLE_MANIFEST_PATH = os.environ.get("RAG_ARTICLE_MANIFEST_PATH", "data/normalized/manifest_articles.json")
-BOOK_INDEX_PATH = os.environ.get("RAG_BOOK_INDEX_PATH", "data/normalized/index_books.faiss")
-ARTICLE_INDEX_PATH = os.environ.get("RAG_ARTICLE_INDEX_PATH", "data/normalized/index_articles.faiss")
-EMBED_MODEL = os.environ.get("RAG_EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+if os.path.isdir("/data") and os.access("/data", os.W_OK):
+    os.environ.setdefault("HF_HOME", "/data/.huggingface")
+    os.environ.setdefault("SENTENCE_TRANSFORMERS_HOME", "/data/.sentence-transformers")
+    os.environ.setdefault("TRANSFORMERS_CACHE", "/data/.cache/hf-transformers")
+
+COMPANY_NAME = os.getenv("RAG_COMPANY_NAME", "Oleksii Obolonskyi")
+COMPANY_EMAIL = os.getenv("RAG_COMPANY_EMAIL", "oleksii.obolonskyi@gmail.com")
+COMPANY_PHONE = os.getenv("RAG_COMPANY_PHONE", "").strip()
+COMPANY_ABOUT = os.getenv(
+    "RAG_COMPANY_ABOUT",
+    "AI Systems & QA Automation Engineering - Agentic RAG Assistant",
+)
+
+@dataclass
+class AppConfig:
+    book_chunks_path: str
+    article_chunks_path: str
+    book_manifest_path: str
+    article_manifest_path: str
+    book_index_path: str
+    article_index_path: str
+    embed_model: str
+    max_context_tokens: int
+    inject_max_chunks: int
+    max_generation_tokens: int
+    book_k: int
+    article_k: int
+    enhanced_book_k: int
+    enhanced_article_k: int
+    per_doc_cap: int
+    overlap_filter: bool
+    retrieve_topk_mult: int
+
+CONFIG = AppConfig(
+    book_chunks_path=os.environ.get("RAG_BOOK_CHUNKS_PATH", "data/normalized/chunks_books.jsonl"),
+    article_chunks_path=os.environ.get("RAG_ARTICLE_CHUNKS_PATH", "data/normalized/chunks_articles.jsonl"),
+    book_manifest_path=os.environ.get("RAG_BOOK_MANIFEST_PATH", "data/normalized/manifest_books.json"),
+    article_manifest_path=os.environ.get("RAG_ARTICLE_MANIFEST_PATH", "data/normalized/manifest_articles.json"),
+    book_index_path=os.environ.get("RAG_BOOK_INDEX_PATH", os.path.join(PERSIST_DIR, "index_books.faiss")),
+    article_index_path=os.environ.get("RAG_ARTICLE_INDEX_PATH", os.path.join(PERSIST_DIR, "index_articles.faiss")),
+    embed_model=os.environ.get("RAG_EMBED_MODEL", "sentence-transformers/all-MiniLM-L6-v2"),
+    max_context_tokens=int(os.getenv("RAG_MAX_CONTEXT_TOKENS", "6000")),
+    inject_max_chunks=int(os.getenv("RAG_INJECT_MAX_CHUNKS", os.getenv("RAG_MAX_CHUNKS", "6"))),
+    max_generation_tokens=int(os.getenv("RAG_MAX_GENERATION_TOKENS", "512")),
+    book_k=8,
+    article_k=4,
+    enhanced_book_k=14,
+    enhanced_article_k=7,
+    per_doc_cap=3,
+    overlap_filter=True,
+    retrieve_topk_mult=int(os.getenv("RAG_RETRIEVE_TOPK_MULT", "2")),
+)
+
+BOOK_CHUNKS_PATH = CONFIG.book_chunks_path
+ARTICLE_CHUNKS_PATH = CONFIG.article_chunks_path
+BOOK_MANIFEST_PATH = CONFIG.book_manifest_path
+ARTICLE_MANIFEST_PATH = CONFIG.article_manifest_path
+BOOK_INDEX_PATH = CONFIG.book_index_path
+ARTICLE_INDEX_PATH = CONFIG.article_index_path
+BOOK_META_PATH = BOOK_INDEX_PATH + ".meta.json"
+ARTICLE_META_PATH = ARTICLE_INDEX_PATH + ".meta.json"
+EMBED_MODEL = CONFIG.embed_model
+EMBED_FALLBACK_MODEL = os.getenv("RAG_EMBED_FALLBACK_MODEL", "sentence-transformers/paraphrase-MiniLM-L3-v2")
+EMBED_LOAD_RETRIES = int(os.getenv("RAG_EMBED_RETRIES", "5"))
+EMBED_LOAD_BACKOFF = float(os.getenv("RAG_EMBED_BACKOFF", "1.5"))
+MAX_CONTEXT_TOKENS = CONFIG.max_context_tokens
+INJECT_MAX_CHUNKS = CONFIG.inject_max_chunks
+MAX_GENERATION_TOKENS = CONFIG.max_generation_tokens
+BOOK_K = CONFIG.book_k
+ARTICLE_K = CONFIG.article_k
+ENHANCED_BOOK_K = CONFIG.enhanced_book_k
+ENHANCED_ARTICLE_K = CONFIG.enhanced_article_k
+PER_DOC_CAP = CONFIG.per_doc_cap
+OVERLAP_FILTER = CONFIG.overlap_filter
+RETRIEVE_TOPK_MULT = CONFIG.retrieve_topk_mult
+
+HF_BASE_URL = "https://router.huggingface.co/v1"
+HF_MODEL_RAW = os.getenv("RAG_HF_MODEL", "Qwen/Qwen2.5-7B-Instruct-1M").strip()
+HF_MODEL_SUFFIX = os.getenv("RAG_HF_PROVIDER_SUFFIX", "").strip()
+HF_TOKEN = os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACEHUB_API_TOKEN")
 
 OLLAMA_BASE_URL = os.environ.get("RAG_OLLAMA_URL", "http://localhost:11434").rstrip("/")
 OLLAMA_MODEL = os.environ.get("RAG_OLLAMA_MODEL", "llama3.2:1b")
 
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
-# Retrieval mix: book-first + article nuance.
-BOOK_K = 12
-ARTICLE_K = 4
-PER_DOC_CAP = 3
-OVERLAP_FILTER = True
+REPO_OWNER = "16bitSega"
+REPO_NAME = "RAG_project"
 
-# Enhanced answer mix: heavier retrieval for deeper answers.
-ENHANCED_BOOK_K = 12
-ENHANCED_ARTICLE_K = 5
+_GITHUB_TOKEN_LOGGED = False
 
 AVOID_PHRASES = [
     "The article discusses",
@@ -126,6 +199,11 @@ def normalize_display_text(s: str) -> str:
     s = re.sub(r"\s+", " ", s).strip()
     return s
 
+def estimate_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, len(text) // 4)
+
 def is_company_question(q: str) -> bool:
     q = (q or "").lower()
     patterns = [
@@ -141,12 +219,11 @@ def is_company_question(q: str) -> bool:
     return any(re.search(p, q) for p in patterns)
 
 def company_answer() -> str:
-    return (
-        f"Company: {COMPANY_NAME}\n"
-        f"Email: {COMPANY_EMAIL}\n"
-        f"Phone: {COMPANY_PHONE}\n"
-        f"About: {COMPANY_ABOUT}"
-    )
+    lines = [f"Company: {COMPANY_NAME}", f"Email: {COMPANY_EMAIL}"]
+    if COMPANY_PHONE:
+        lines.append(f"Phone: {COMPANY_PHONE}")
+    lines.append(f"About: {COMPANY_ABOUT}")
+    return "\n".join(lines)
 
 def sanitize_answer(text: str) -> str:
     if not text:
@@ -269,9 +346,48 @@ def compute_stats(chunks: List[Chunk], manifest: Dict, doc_index: Dict[str, Dict
         "mcp_blocks_total": mcp_blocks,
         "sources_lines": sources_lines,
     }
+def _is_transient_hf_error(err: Exception) -> bool:
+    s = str(err).lower()
+    return (
+        "502" in s
+        or "503" in s
+        or "504" in s
+        or "bad gateway" in s
+        or "timed out" in s
+        or "connection error" in s
+    )
+
 @st.cache_resource(show_spinner=False)
-def load_embedder(_model_name: str) -> SentenceTransformer:
-    return SentenceTransformer(_model_name)
+def load_embedder(model_name: str) -> SentenceTransformer:
+    last_err: Optional[Exception] = None
+    for attempt in range(EMBED_LOAD_RETRIES):
+        try:
+            return SentenceTransformer(model_name)
+        except Exception as e:
+            last_err = e
+            if not _is_transient_hf_error(e):
+                break
+            sleep_s = (EMBED_LOAD_BACKOFF ** attempt) + random.random() * 0.25
+            time.sleep(sleep_s)
+
+    if EMBED_FALLBACK_MODEL and EMBED_FALLBACK_MODEL != model_name:
+        for attempt in range(EMBED_LOAD_RETRIES):
+            try:
+                st.session_state["embedder_fallback_used"] = True
+                st.session_state["embedder_model_active"] = EMBED_FALLBACK_MODEL
+                return SentenceTransformer(EMBED_FALLBACK_MODEL)
+            except Exception as e:
+                last_err = e
+                if not _is_transient_hf_error(e):
+                    break
+                sleep_s = (EMBED_LOAD_BACKOFF ** attempt) + random.random() * 0.25
+                time.sleep(sleep_s)
+
+    raise RuntimeError(
+        "Embedding model download failed after retries. "
+        f"Primary={model_name}, Fallback={EMBED_FALLBACK_MODEL}. "
+        f"Last error: {last_err}"
+    )
 
 def build_faiss_index(vectors: np.ndarray) -> faiss.Index:
     dim = vectors.shape[1]
@@ -280,23 +396,101 @@ def build_faiss_index(vectors: np.ndarray) -> faiss.Index:
     index.add(vectors)
     return index
 
+def file_fingerprint(path: str) -> Optional[str]:
+    try:
+        stinfo = os.stat(path)
+    except FileNotFoundError:
+        return None
+    h = hashlib.sha256()
+    h.update(f"{stinfo.st_size}:{int(stinfo.st_mtime)}".encode("utf-8"))
+    try:
+        with open(path, "rb") as f:
+            head = f.read(1024 * 1024)
+            h.update(head)
+            if stinfo.st_size > 1024 * 1024:
+                f.seek(max(0, stinfo.st_size - 1024 * 1024))
+                tail = f.read(1024 * 1024)
+                h.update(tail)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+def compute_fingerprint(kind: str, embed_model: str, chunks_path: str, manifest_path: str, params: Dict) -> str:
+    payload = {
+        "kind": kind,
+        "embed_model": embed_model,
+        "chunks_fp": file_fingerprint(chunks_path),
+        "manifest_fp": file_fingerprint(manifest_path),
+        "params": params,
+    }
+    raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+def load_meta(path: str) -> Dict:
+    if not Path(path).exists():
+        return {}
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+def save_meta(path: str, meta: Dict) -> None:
+    tmp = f"{path}.tmp"
+    Path(tmp).write_text(json.dumps(meta, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+
 def load_or_build_index(
+    kind: str,
     chunks: List[Chunk],
     embedder: SentenceTransformer,
+    chunks_path: str,
+    manifest_path: str,
     index_path: str,
-    source_path: Optional[str] = None,
-) -> faiss.Index:
+    meta_path: str,
+    *,
+    params: Optional[Dict] = None,
+    fingerprint: Optional[str] = None,
+) -> Tuple[faiss.Index, Dict]:
+    if embedder is None:
+        raise RuntimeError("Embedder is not available; cannot build or load index.")
     p = Path(index_path)
-    src = Path(source_path) if source_path else None
-    if p.exists() and (not src or not src.exists() or p.stat().st_mtime >= src.stat().st_mtime):
-        return faiss.read_index(str(p))
+    if params is None:
+        params = {
+            "normalize_embeddings": True,
+            "dim": getattr(embedder, "get_sentence_embedding_dimension", lambda: None)(),
+            "engine": "faiss",
+        }
+    if fingerprint is None:
+        fingerprint = compute_fingerprint(kind, EMBED_MODEL, chunks_path, manifest_path, params)
+    if p.exists() and p.stat().st_size > 0 and Path(meta_path).exists():
+        meta = load_meta(meta_path)
+        if meta.get("fingerprint") == fingerprint:
+            return faiss.read_index(str(p)), meta
+
     texts = [c.text for c in chunks]
-    vecs = embedder.encode(texts, batch_size=32, show_progress_bar=True, normalize_embeddings=True)
+    show_progress = os.getenv("RAG_SHOW_EMBED_PROGRESS", "0") == "1"
+    with st.spinner(f"Building {kind} retrieval index (first run or dataset changed)..."):
+        vecs = embedder.encode(
+            texts,
+            batch_size=32,
+            show_progress_bar=show_progress,
+            normalize_embeddings=True,
+        )
     vecs = np.asarray(vecs, dtype="float32")
     index = build_faiss_index(vecs)
     p.parent.mkdir(parents=True, exist_ok=True)
     faiss.write_index(index, str(p))
-    return index
+    meta = {
+        "fingerprint": fingerprint,
+        "kind": kind,
+        "embed_model": EMBED_MODEL,
+        "chunks_path": chunks_path,
+        "manifest_path": manifest_path,
+        "params": params,
+        "built_at": datetime.now(timezone.utc).isoformat(),
+    }
+    save_meta(meta_path, meta)
+    return index, meta
 
 def retrieve(query: str, embedder: SentenceTransformer, index: faiss.Index, chunks: List[Chunk], k: int = 8) -> List[Tuple[float, Chunk]]:
     qv = embedder.encode([query], normalize_embeddings=True)
@@ -387,6 +581,49 @@ def build_context(
         parts.append("ARTICLE EXCERPTS:\n" + "\n\n".join(article_parts))
     return "\n\n".join(parts)
 
+def build_limited_context(
+    hits: List[Tuple[float, Chunk]],
+    doc_index: Dict[str, Dict],
+    tags: Dict[str, str],
+    max_chars_per_chunk: int = 1400,
+) -> Tuple[str, Dict[str, int]]:
+    parts: List[str] = []
+    tok = 0
+    used = 0
+    seen_sections = set()
+    for _, c in hits:
+        if used >= INJECT_MAX_CHUNKS:
+            break
+        t = normalize_display_text(c.text)
+        if len(t) > max_chars_per_chunk:
+            t = t[:max_chars_per_chunk] + "..."
+        heading = chunk_heading(c, doc_index, tags)
+        block = f"{heading}\n{t}"
+        source_type = infer_source_type(c.doc_id, doc_index.get(c.doc_id))
+        section = "ARTICLE EXCERPTS:" if source_type == "article" else "BOOK EXCERPTS:"
+        section_add = ""
+        if section not in seen_sections:
+            section_add = section
+        addition = (section_add + "\n" if section_add else "") + block
+        add_tokens = estimate_tokens(addition)
+        if tok + add_tokens > MAX_CONTEXT_TOKENS:
+            break
+        if section_add:
+            parts.append(section_add)
+            seen_sections.add(section)
+        parts.append(block)
+        tok += add_tokens
+        used += 1
+    return (
+        "\n\n".join(parts),
+        {
+            "context_tokens": tok,
+            "used_chunks": used,
+            "max_chunks": INJECT_MAX_CHUNKS,
+            "max_context_tokens": MAX_CONTEXT_TOKENS,
+        },
+    )
+
 def chunk_keyword_overlap(chunk: Chunk, terms: List[str]) -> int:
     if not terms:
         return 0
@@ -427,8 +664,8 @@ def retrieve_books_and_articles(
     book_k: int,
     article_k: int,
 ) -> Tuple[List[Tuple[float, Chunk]], List[Tuple[float, Chunk]]]:
-    oversample_book = book_k * 2
-    oversample_article = article_k * 2
+    oversample_book = book_k * RETRIEVE_TOPK_MULT
+    oversample_article = article_k * RETRIEVE_TOPK_MULT
     book_hits = retrieve(query, embedder, book_index, book_chunks, k=oversample_book)
     article_hits = retrieve(query, embedder, article_index, article_chunks, k=oversample_article)
     book_hits = refine_hits(book_hits, query)
@@ -444,6 +681,8 @@ def answer_question(
     article_k: int,
     enhanced: bool = False,
 ) -> Tuple[str, List[str], bool]:
+    if not st.session_state.get("embedder_ready") or embedder is None or book_index is None or article_index is None:
+        return "Embeddings unavailable (HF Hub temporary error). Try again later.", [], False
     book_hits, article_hits = retrieve_books_and_articles(
         question,
         embedder,
@@ -460,7 +699,7 @@ def answer_question(
     if not all_hits or not_found_by_terms(question, all_hits):
         return "Not found in dataset.", citations, False
 
-    context = build_context(book_hits, article_hits, doc_index, citation_tags)
+    context, ctx_stats = build_limited_context(all_hits, doc_index, citation_tags)
     avoid_text = "; ".join(AVOID_PHRASES)
     base_rules = (
         "You must answer using only the provided context.\n"
@@ -490,21 +729,108 @@ def answer_question(
         + format_rules
         + f"\nQuestion:\n{question}\n\nContext:\n{context}\n\nAnswer:"
     )
-    answer, err = ollama_chat(prompt)
-    if err or not answer:
-        return "Not found in dataset.", citations, False
+    prompt_tokens = estimate_tokens(prompt)
+    total_est = ctx_stats["context_tokens"] + prompt_tokens + MAX_GENERATION_TOKENS
+    st.session_state["token_stats"] = {
+        "context_tokens": ctx_stats["context_tokens"],
+        "prompt_tokens": prompt_tokens,
+        "generation_tokens": MAX_GENERATION_TOKENS,
+        "total_tokens": total_est,
+        "chunks_used": ctx_stats["used_chunks"],
+        "chunks_cap": INJECT_MAX_CHUNKS,
+        "context_cap": MAX_CONTEXT_TOKENS,
+    }
+    answer, err, meta = llm_chat(prompt)
+    if meta and meta.get("model"):
+        st.session_state["active_model"] = meta["model"]
+    if err:
+        if is_model_not_supported(err):
+            render_model_recommendations()
+            with st.expander("Model error details"):
+                st.code(err)
+        else:
+            st.error(err)
+        return f"Model error: {err}", citations, False
+    if not answer:
+        st.error("Empty response from model")
+        return "Model error: Empty response from model", citations, False
     return sanitize_answer(answer), citations, True
 
-def ollama_chat(prompt: str, timeout: Tuple[int,int] = (10, 600)) -> Tuple[str, Optional[str]]:
+def system_message() -> str:
+    contact = f"{COMPANY_EMAIL}, {COMPANY_PHONE}" if COMPANY_PHONE else COMPANY_EMAIL
+    return (
+        f"You are an assistant for {COMPANY_NAME}. Contact: {contact}. "
+        f"{COMPANY_ABOUT}. Answer only from the provided context. "
+        "Keep answers concise. Cite sources using the provided citation tags exactly."
+    )
+
+def get_effective_hf_model() -> str:
+    if HF_MODEL_SUFFIX and ":" not in HF_MODEL_RAW:
+        return f"{HF_MODEL_RAW}:{HF_MODEL_SUFFIX}"
+    return HF_MODEL_RAW
+
+RECOMMENDED_MODELS = [
+    "Qwen/Qwen2.5-7B-Instruct-1M:featherless-ai",
+    "Qwen/Qwen2.5-7B-Instruct:featherless-ai",
+    "mistralai/Mistral-7B-Instruct-v0.3",
+    "HuggingFaceTB/SmolLM3-3B",
+    "google/gemma-2-9b-it",
+]
+
+def is_model_not_supported(err: str) -> bool:
+    s = (err or "").lower()
+    return "model_not_supported" in s or "not supported by any provider you have enabled" in s
+
+def render_model_recommendations() -> None:
+    st.error("HF Router: model is not supported by your enabled providers.")
+    st.markdown("**Fix options:**")
+    st.markdown("- Use the provider-suffixed model id shown on the model page (e.g. `...:featherless-ai`).")
+    st.markdown("- Or enable additional Inference Providers in your HF account settings.")
+    st.markdown("- Or switch to a model that is served by a provider you have enabled.")
+    st.markdown("**Try one of these model IDs:**")
+    for mid in RECOMMENDED_MODELS:
+        st.code(mid)
+    st.markdown("Set `RAG_HF_MODEL` to one of the above, or set `RAG_HF_PROVIDER_SUFFIX=featherless-ai` for Qwen.")
+
+def is_running_on_spaces() -> bool:
+    if os.environ.get("HF_SPACE_ID") or os.environ.get("SPACE_ID"):
+        return True
+    return (os.environ.get("SYSTEM") or "").strip().lower() == "spaces"
+
+@st.cache_resource(show_spinner=False)
+def get_hf_router_client() -> OpenAI:
+    token = os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACEHUB_API_TOKEN")
+    if not token:
+        raise RuntimeError("HF_TOKEN is not set. Add it as a Hugging Face Secret.")
+    return OpenAI(base_url=HF_BASE_URL, api_key=token)
+
+def hf_router_chat(prompt: str) -> Tuple[str, Optional[str], Optional[Dict[str, str]]]:
+    model_id = get_effective_hf_model()
+    try:
+        client = get_hf_router_client()
+        completion = client.chat.completions.create(
+            model=model_id,
+            messages=[
+                {"role": "system", "content": "You are a helpful assistant. Follow the instructions and use provided context only when required."},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=MAX_GENERATION_TOKENS,
+            temperature=0.2,
+        )
+        return (completion.choices[0].message.content or "").strip(), None, {"model": model_id}
+    except Exception as e:
+        return "", str(e), {"model": model_id}
+
+def ollama_chat(prompt: str, timeout: Tuple[int, int] = (10, 600)) -> Tuple[str, Optional[str]]:
     url = f"{OLLAMA_BASE_URL}/api/chat"
     payload = {
         "model": OLLAMA_MODEL,
         "messages": [
-            {"role": "system", "content": f"You are an assistant for {COMPANY_NAME}. Contact: {COMPANY_EMAIL}, {COMPANY_PHONE}. {COMPANY_ABOUT}. Answer only from the provided context. Keep answers concise. Cite sources using the provided citation tags exactly."},
+            {"role": "system", "content": system_message()},
             {"role": "user", "content": prompt},
         ],
         "stream": False,
-        "options": {"temperature": 0.2}
+        "options": {"temperature": 0.2, "num_predict": MAX_GENERATION_TOKENS},
     }
     try:
         r = requests.post(url, json=payload, timeout=timeout)
@@ -515,11 +841,55 @@ def ollama_chat(prompt: str, timeout: Tuple[int,int] = (10, 600)) -> Tuple[str, 
     except Exception as e:
         return "", str(e)
 
+def llm_chat(prompt: str, timeout: Tuple[int, int] = (10, 600)) -> Tuple[str, Optional[str], Optional[Dict[str, str]]]:
+    """
+    Routes generation to HF if configured; otherwise falls back to Ollama.
+    Prefer explicit env var if you want:
+      RAG_LLM_BACKEND=hf  or  RAG_LLM_BACKEND=ollama
+    """
+    backend = (os.environ.get("RAG_LLM_BACKEND", "") or "").strip().lower()
+
+    if backend == "hf-router":
+        return hf_router_chat(prompt)
+    if backend == "ollama":
+        text, err = ollama_chat(prompt)
+        return text, err, None
+    if is_running_on_spaces():
+        return hf_router_chat(prompt)
+    if (HF_TOKEN or "").strip():
+        return hf_router_chat(prompt)
+    text, err = ollama_chat(prompt)
+    return text, err, None
+
 def github_create_issue(title: str, body: str, labels: Optional[List[str]] = None) -> Tuple[Optional[int], Optional[str]]:
-    if not GITHUB_TOKEN:
-        return None, "Missing GITHUB_TOKEN"
+    global _GITHUB_TOKEN_LOGGED
+    token = (os.getenv("GITHUB_TOKEN") or "").strip()
+    if not _GITHUB_TOKEN_LOGGED:
+        print("GitHub token present:", bool(token), "len:", len(token))
+        _GITHUB_TOKEN_LOGGED = True
+    if not token:
+        return None, "GITHUB_TOKEN is missing. Add it as a Hugging Face Secret and restart the Space."
+    if not (title or "").strip() or not (body or "").strip():
+        return None, "GitHub issue title/body must be non-empty."
     url = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/issues"
-    headers = {"Authorization": f"Bearer {GITHUB_TOKEN}", "Accept": "application/vnd.github+json"}
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    try:
+        auth_resp = requests.get("https://api.github.com/user", headers=headers, timeout=(10, 30))
+        if auth_resp.status_code != 200:
+            return (
+                None,
+                "GitHub auth failed "
+                f"(status={auth_resp.status_code}): {auth_resp.text}. "
+                "This usually means the token is invalid/expired, or you copied it incorrectly. "
+                "If the repo is under an org with SSO, authorize the token for that org.",
+            )
+    except Exception as e:
+        return None, f"GitHub auth check failed: {e}"
     payload = {"title": title, "body": body}
     if labels:
         payload["labels"] = labels
@@ -528,8 +898,12 @@ def github_create_issue(title: str, body: str, labels: Optional[List[str]] = Non
         r.raise_for_status()
         j = r.json()
         return int(j.get("number")), None
+    except requests.exceptions.HTTPError:
+        status = r.status_code if "r" in locals() else "unknown"
+        body_text = r.text if "r" in locals() else ""
+        return None, f"Failed to create GitHub issue ({status}): {body_text}"
     except Exception as e:
-        return None, str(e)
+        return None, f"Failed to create GitHub issue: {e}"
 
 def valid_email(email: str) -> bool:
     email = (email or "").strip()
@@ -538,11 +912,12 @@ def valid_email(email: str) -> bool:
 def build_issue_body(user_name: str, user_email: str, summary: str, description: str, question: str, citations: List[str]) -> str:
     now = datetime.now(timezone.utc).isoformat()
     cits = "\n".join(f"- {c}" for c in citations) if citations else "(none)"
+    contact = f"{COMPANY_EMAIL} / {COMPANY_PHONE}" if COMPANY_PHONE else COMPANY_EMAIL
     return (
         f"Reporter: {user_name} <{user_email}>\n"
         f"Time (UTC): {now}\n"
         f"Company: {COMPANY_NAME}\n"
-        f"Contact: {COMPANY_EMAIL} / {COMPANY_PHONE}\n\n"
+        f"Contact: {contact}\n\n"
         f"Summary:\n{summary}\n\n"
         f"Description:\n{description}\n\n"
         f"User question:\n{question}\n\n"
@@ -568,32 +943,27 @@ button[aria-label^="MCP •"]::before{content:"MCP";position:absolute;left:0.6re
 
 if "is_thinking" not in st.session_state:
     st.session_state["is_thinking"] = False
-
-with st.sidebar:
-    st.markdown(f"**Company:** {COMPANY_NAME}")
-    st.markdown(f"**Contact:** {COMPANY_EMAIL} · {COMPANY_PHONE}")
-    st.caption(COMPANY_ABOUT)
-    st.write("")
-    st.subheader("Support")
-    st.caption("If an answer is not found in the dataset, you can create a support ticket (GitHub issue).")
-    st.session_state.setdefault("open_ticket_ui", False)
-    if st.button("Open ticket form", use_container_width=True, disabled=st.session_state["is_thinking"]):
-        st.session_state["open_ticket_ui"] = True
-    st.write("")
-    st.subheader("LLM")
-    st.markdown(f"- Model: `{OLLAMA_MODEL}`")
-    st.markdown(f"- URL: `{OLLAMA_BASE_URL}`")
-    st.write("")
-    st.subheader("Embedding model (retrieval)")
-    st.code(EMBED_MODEL)
-    st.write("")
-    st.subheader("Retrieval settings")
-    st.caption(f"book_k={BOOK_K}, article_k={ARTICLE_K}, per_doc_cap={PER_DOC_CAP}, overlap_filter={OVERLAP_FILTER}")
-    st.subheader("Dataset stats")
-    st.caption("Local dataset only")
 @st.cache_data(show_spinner=False)
 def load_dataset(path: str) -> List[Chunk]:
     return read_chunks_jsonl(path)
+
+def require_file(path: str, label: str) -> bool:
+    if Path(path).exists():
+        return True
+    st.error(
+        f"Missing {label} at `{path}`. Upload the dataset files or rebuild them "
+        "before running the app."
+    )
+    return False
+
+missing_data = False
+missing_data |= not require_file(BOOK_CHUNKS_PATH, "book chunks")
+missing_data |= not require_file(ARTICLE_CHUNKS_PATH, "article chunks")
+missing_data |= not require_file(BOOK_MANIFEST_PATH, "book manifest")
+missing_data |= not require_file(ARTICLE_MANIFEST_PATH, "article manifest")
+
+if missing_data:
+    st.stop()
 
 book_chunks = load_dataset(BOOK_CHUNKS_PATH)
 article_chunks = load_dataset(ARTICLE_CHUNKS_PATH)
@@ -604,16 +974,152 @@ article_doc_index = build_doc_index(article_manifest)
 doc_index = merge_doc_indexes(book_doc_index, article_doc_index)
 book_stats = compute_stats(book_chunks, book_manifest, book_doc_index)
 article_stats = compute_stats(article_chunks, article_manifest, article_doc_index)
-embedder = load_embedder(EMBED_MODEL)
-book_index = load_or_build_index(book_chunks, embedder, BOOK_INDEX_PATH, BOOK_CHUNKS_PATH)
-article_index = load_or_build_index(article_chunks, embedder, ARTICLE_INDEX_PATH, ARTICLE_CHUNKS_PATH)
+try:
+    embedder = load_embedder(EMBED_MODEL)
+    st.session_state["embedder_ready"] = True
+    st.session_state.setdefault("embedder_model_active", EMBED_MODEL)
+except Exception as e:
+    embedder = None
+    st.session_state["embedder_ready"] = False
+    st.session_state["embedder_error"] = str(e)
+
+@st.cache_resource(show_spinner=False)
+def get_indexes(book_fp: str, article_fp: str) -> Tuple[faiss.Index, faiss.Index]:
+    params = {
+        "normalize_embeddings": True,
+        "dim": getattr(embedder, "get_sentence_embedding_dimension", lambda: None)(),
+        "engine": "faiss",
+    }
+    book_index, _ = load_or_build_index(
+        "books",
+        book_chunks,
+        embedder,
+        BOOK_CHUNKS_PATH,
+        BOOK_MANIFEST_PATH,
+        BOOK_INDEX_PATH,
+        BOOK_META_PATH,
+        params=params,
+        fingerprint=book_fp,
+    )
+    article_index, _ = load_or_build_index(
+        "articles",
+        article_chunks,
+        embedder,
+        ARTICLE_CHUNKS_PATH,
+        ARTICLE_MANIFEST_PATH,
+        ARTICLE_INDEX_PATH,
+        ARTICLE_META_PATH,
+        params=params,
+        fingerprint=article_fp,
+    )
+    return book_index, article_index
+
+if st.session_state.get("embedder_ready"):
+    index_params = {
+        "normalize_embeddings": True,
+        "dim": getattr(embedder, "get_sentence_embedding_dimension", lambda: None)(),
+        "engine": "faiss",
+    }
+    book_fp = compute_fingerprint("books", EMBED_MODEL, BOOK_CHUNKS_PATH, BOOK_MANIFEST_PATH, index_params)
+    article_fp = compute_fingerprint("articles", EMBED_MODEL, ARTICLE_CHUNKS_PATH, ARTICLE_MANIFEST_PATH, index_params)
+    book_index, article_index = get_indexes(book_fp, article_fp)
+else:
+    book_index = None
+    article_index = None
+
+read_only_mode = not st.session_state.get("embedder_ready", True)
+
+with st.sidebar:
+    st.markdown(f"**Author:** {COMPANY_NAME}")
+    contact_line = f"{COMPANY_EMAIL} | {COMPANY_PHONE}" if COMPANY_PHONE else COMPANY_EMAIL
+    st.markdown(f"**Contact:** {contact_line}")
+    st.caption(COMPANY_ABOUT)
+    st.write("")
+    st.subheader("Support")
+    st.caption("If an answer is not found in the dataset, you can create a support ticket (GitHub issue).")
+    if st.button(
+        "Open ticket form",
+        key="sidebar_open_ticket_btn",
+        width="stretch",
+        disabled=st.session_state["is_thinking"],
+    ):
+        st.session_state["open_ticket_ui"] = True
+    if read_only_mode:
+        st.warning("Embeddings unavailable (HF Hub temporary error). App is in read-only mode.")
+        if st.button("Retry loading embeddings", key="retry_embed_btn", width="stretch"):
+            load_embedder.clear()
+            st.session_state.pop("embedder_error", None)
+            st.rerun()
+    st.write("")
+    st.subheader("LLM")
+    st.markdown(f"- Active model: `{st.session_state.get('active_model', get_effective_hf_model())}`")
+    st.write("")
+    st.subheader("Embedding model (retrieval)")
+    st.code(EMBED_MODEL)
+    st.write("")
+    st.subheader("Retrieval settings")
+    st.caption(f"book_k={BOOK_K}, article_k={ARTICLE_K}, per_doc_cap={PER_DOC_CAP}, overlap_filter={OVERLAP_FILTER}")
+    st.markdown("### Dataset Stats")
+    st.write("")
+    st.markdown("**Books + MCP**")
+    st.write(f"Chunk length: min {book_stats['length_min']}, median {book_stats['length_median']}, max {book_stats['length_max']}")
+    st.write("")
+    st.markdown("**Articles**")
+    st.write(f"Chunk length: min {article_stats['length_min']}, median {article_stats['length_median']}, max {article_stats['length_max']}")
+    st.write("")
+    st.markdown("**By type (inferred)**")
+    for k in ["book", "mcp", "article"]:
+        total = 0
+        if k in book_stats["type_counts"]:
+            total += book_stats["type_counts"][k]
+        if k in article_stats["type_counts"]:
+            total += article_stats["type_counts"][k]
+        if total:
+            st.write(f"{k}: {total}")
+    st.write("")
+    ts = st.session_state.get("token_stats")
+    if ts:
+        st.markdown("**Token Consumption (est.)**")
+        st.markdown(f"- Context tokens: `{ts['context_tokens']}` / `{ts['context_cap']}`")
+        st.markdown(f"- Chunks used: `{ts['chunks_used']}` / `{ts['chunks_cap']}`")
+        st.markdown(f"- Prompt tokens: `{ts['prompt_tokens']}`")
+        st.markdown(f"- Generation tokens (max): `{ts['generation_tokens']}`")
+        st.markdown(f"- **Total per request (est.):** `{ts['total_tokens']}`")
+        if ts["context_tokens"] >= int(0.9 * ts["context_cap"]):
+            st.warning("Context near token limit; answers may truncate.")
+    else:
+        st.markdown("_Ask a question to see token usage._")
+    st.write("")
+    st.session_state.setdefault("show_sources", False)
+    st.markdown('<div class="stacked-control sources-btn">', unsafe_allow_html=True)
+    if st.button(
+        "Sources (click to expand the list)",
+        key="sidebar_sources_btn",
+        width="stretch",
+        disabled=st.session_state["is_thinking"],
+    ):
+        st.session_state["show_sources"] = not st.session_state["show_sources"]
+    st.markdown("</div>", unsafe_allow_html=True)
+    if st.session_state["show_sources"]:
+        if book_stats["mcp_docs_count"]:
+            mcp_line = f"MCP: {book_stats['mcp_docs_count']} docs"
+            if book_stats["mcp_blocks_total"]:
+                mcp_line += f", {book_stats['mcp_blocks_total']} blocks"
+            st.write(mcp_line)
+        for line in book_stats["sources_lines"]:
+            st.write(line)
+        if article_stats["sources_lines"]:
+            st.write("")
+            st.markdown("**Article sources**")
+            for line in article_stats["sources_lines"]:
+                st.write(line)
 
 if "chat" not in st.session_state:
     st.session_state["chat"] = []
 if "pending_question" not in st.session_state:
     st.session_state["pending_question"] = ""
-if "ticket_prefill" not in st.session_state:
-    st.session_state["ticket_prefill"] = None
+st.session_state.setdefault("open_ticket_ui", False)
+st.session_state.setdefault("ticket_prefill", {"question": "", "citations": []})
 if "enhancing_key" not in st.session_state:
     st.session_state["enhancing_key"] = None
 if "active_action" not in st.session_state:
@@ -648,42 +1154,6 @@ def parse_generated_questions(text: str) -> List[str]:
             break
     return cleaned
 
-with st.sidebar:
-    st.write("")
-    st.markdown("**Books + MCP**")
-    st.write(f"Chunk length: min {book_stats['length_min']}, median {book_stats['length_median']}, max {book_stats['length_max']}")
-    st.write("")
-    st.markdown("**Articles**")
-    st.write(f"Chunk length: min {article_stats['length_min']}, median {article_stats['length_median']}, max {article_stats['length_max']}")
-    st.write("")
-    st.markdown("**By type (inferred)**")
-    for k in ["book", "mcp", "article"]:
-        total = 0
-        if k in book_stats["type_counts"]:
-            total += book_stats["type_counts"][k]
-        if k in article_stats["type_counts"]:
-            total += article_stats["type_counts"][k]
-        if total:
-            st.write(f"{k}: {total}")
-    st.write("")
-    st.session_state.setdefault("show_sources", False)
-    st.markdown('<div class="stacked-control sources-btn">', unsafe_allow_html=True)
-    if st.button("Sources (click to expand the list)", use_container_width=True, disabled=st.session_state["is_thinking"]):
-        st.session_state["show_sources"] = not st.session_state["show_sources"]
-    st.markdown("</div>", unsafe_allow_html=True)
-    if st.session_state["show_sources"]:
-        if book_stats["mcp_docs_count"]:
-            mcp_line = f"MCP: {book_stats['mcp_docs_count']} docs"
-            if book_stats["mcp_blocks_total"]:
-                mcp_line += f", {book_stats['mcp_blocks_total']} blocks"
-            st.write(mcp_line)
-        for line in book_stats["sources_lines"]:
-            st.write(line)
-        if article_stats["sources_lines"]:
-            st.write("")
-            st.markdown("**Article sources**")
-            for line in article_stats["sources_lines"]:
-                st.write(line)
 
 def run_enhance(question: str, enhanced_key: str):
     if not question or not enhanced_key:
@@ -698,18 +1168,42 @@ def run_enhance(question: str, enhanced_key: str):
     if ok:
         st.session_state[enhanced_key] = {"answer": answer, "citations": citations, "not_found": False}
     else:
-        st.session_state[enhanced_key] = {"answer": "Not found in dataset.", "citations": [], "not_found": True}
-        st.session_state["ticket_prefill"] = {"question": question, "citations": citations}
+        not_found = answer.strip() == "Not found in dataset."
+        st.session_state[enhanced_key] = {"answer": answer, "citations": citations, "not_found": not_found}
+        if not_found:
+            st.session_state["ticket_prefill"] = {"question": question, "citations": citations}
     st.session_state["enhancing_key"] = None
 
 def run_regen():
     gen_prompt = (
-        "Generate exactly 3 concise user questions about MCP and AI agents orchestration. "
-        "Return each question on its own line without extra text."
+        "Generate exactly 3 short, smart user questions for this app about AI agents, "
+        "orchestration, MCP, tool use, and RAG. One question per line. No numbering."
     )
-    text, err = ollama_chat(gen_prompt)
-    if err or not text:
+    prompt_tokens = estimate_tokens(gen_prompt)
+    st.session_state["token_stats"] = {
+        "context_tokens": 0,
+        "prompt_tokens": prompt_tokens,
+        "generation_tokens": MAX_GENERATION_TOKENS,
+        "total_tokens": prompt_tokens + MAX_GENERATION_TOKENS,
+        "chunks_used": 0,
+        "chunks_cap": INJECT_MAX_CHUNKS,
+        "context_cap": MAX_CONTEXT_TOKENS,
+    }
+    text, err, meta = llm_chat(gen_prompt)
+    if meta and meta.get("model"):
+        st.session_state["active_model"] = meta["model"]
+    if err:
+        if is_model_not_supported(err):
+            render_model_recommendations()
+            with st.expander("Model error details"):
+                st.code(err)
+        else:
+            st.error(err)
         st.warning(f"LLM request failed: {err}")
+        return
+    if not text:
+        st.error("Empty response from model")
+        st.warning("LLM request failed: empty response")
         return
     qs = parse_generated_questions(text)
     if len(qs) == 3:
@@ -756,7 +1250,9 @@ with left:
     st.markdown('<div class="sticky-wrap">', unsafe_allow_html=True)
     st.markdown("## Agentic RAG: Books + MCP + Articles")
     st.caption("You are welcome to ask your question related to AI Agents in the chat window or tap on sample questions below. The application responds with citations (file and page when available) and chunk IDs. Sources are listed in Dataset stats in the sidebar.")
-    question = st.chat_input("Ask a question (dataset-only)", disabled=st.session_state["is_thinking"])
+    if read_only_mode:
+        st.warning("Embeddings unavailable (HF Hub temporary error). App is in read-only mode. Try again later.")
+    question = st.chat_input("Ask a question (dataset-only)", disabled=st.session_state["is_thinking"] or read_only_mode)
     if (st.session_state.get("active_action") or {}).get("type") == "answer":
         st.markdown("**Thinking...**")
         st.spinner("Thinking...")
@@ -798,7 +1294,7 @@ with left:
             if st.button(
                 "Sources (click to expand the list)",
                 key=f"sources_btn_{sel_i}",
-                use_container_width=True,
+                width="stretch",
                 disabled=st.session_state["is_thinking"],
             ):
                 st.session_state[show_key] = not st.session_state[show_key]
@@ -808,7 +1304,7 @@ with left:
                     st.markdown(f"- {safe_text(c)}", unsafe_allow_html=True)
         if amsg.get("not_found"):
             st.info("Not found in dataset. If you believe the topic is missing, please open a support ticket.")
-            if st.button("Open ticket form", key="ticket_btn_single", use_container_width=False, disabled=st.session_state["is_thinking"]):
+            if st.button("Open ticket form", key="ticket_btn_single", width="content", disabled=st.session_state["is_thinking"]):
                 st.session_state["open_ticket_ui"] = True
         else:
             enhanced_key = f"enhanced_answer_{sel_i}"
@@ -821,8 +1317,8 @@ with left:
                     if st.button(
                         "Enhance the answer (x2 chunks)",
                         key=enhance_btn_key,
-                        use_container_width=True,
-                        disabled=st.session_state["is_thinking"],
+                        width="stretch",
+                        disabled=st.session_state["is_thinking"] or read_only_mode,
                     ):
                         q_text = qmsg.get("content", "") or st.session_state.get("last_question") or ""
                         if q_text:
@@ -836,7 +1332,7 @@ with left:
                     if st.button(
                         "Open ticket form",
                         key=ticket_key,
-                        use_container_width=True,
+                        width="stretch",
                         disabled=st.session_state["is_thinking"],
                     ):
                         st.session_state["open_ticket_ui"] = True
@@ -854,7 +1350,7 @@ with left:
                         if st.button(
                             "Sources (click to expand the list)",
                             key=f"sources_btn_enh_{sel_i}",
-                            use_container_width=True,
+                            width="stretch",
                             disabled=st.session_state["is_thinking"],
                         ):
                             st.session_state[show_key] = not st.session_state[show_key]
@@ -863,7 +1359,7 @@ with left:
                         if st.button(
                             "Open ticket form",
                             key=f"ticket_btn_enh_{sel_i}",
-                            use_container_width=True,
+                            width="stretch",
                             disabled=st.session_state["is_thinking"],
                         ):
                             st.session_state["open_ticket_ui"] = True
@@ -876,15 +1372,15 @@ sq1, sq2, sq3 = st.columns(3)
 with sq1:
     st.markdown("**AIMA**")
     for i, q in enumerate(AIMA_QUESTIONS, 1):
-        st.button(q, on_click=sample_click, args=(q,), key=f"sq_aima_{i}", use_container_width=True, disabled=st.session_state["is_thinking"])
+        st.button(q, on_click=sample_click, args=(q,), key=f"sq_aima_{i}", width="stretch", disabled=st.session_state["is_thinking"] or read_only_mode)
 with sq2:
     st.markdown("**Agentic Design Patterns**")
     for i, q in enumerate(AGENTIC_QUESTIONS, 1):
-        st.button(q, on_click=sample_click, args=(q,), key=f"sq_agentic_{i}", use_container_width=True, disabled=st.session_state["is_thinking"])
+        st.button(q, on_click=sample_click, args=(q,), key=f"sq_agentic_{i}", width="stretch", disabled=st.session_state["is_thinking"] or read_only_mode)
 with sq3:
     st.markdown("**Generative AI Design Patterns**")
     for i, q in enumerate(GENAI_QUESTIONS, 1):
-        st.button(q, on_click=sample_click, args=(q,), key=f"sq_genai_{i}", use_container_width=True, disabled=st.session_state["is_thinking"])
+        st.button(q, on_click=sample_click, args=(q,), key=f"sq_genai_{i}", width="stretch", disabled=st.session_state["is_thinking"] or read_only_mode)
 
 st.markdown("### Article questions")
 st.session_state.setdefault("article_questions", ARTICLE_QUESTIONS_DEFAULT)
@@ -892,11 +1388,12 @@ aq1, aq2 = st.columns([2, 1])
 with aq1:
     for i, q in enumerate(st.session_state["article_questions"], 1):
         label = f"MCP • {q}" if i == 1 else q
-        st.button(label, on_click=sample_click, args=(q,), key=f"sq_article_{i}", use_container_width=True, disabled=st.session_state["is_thinking"])
+        st.button(label, on_click=sample_click, args=(q,), key=f"sq_article_{i}", width="stretch", disabled=st.session_state["is_thinking"] or read_only_mode)
 with aq2:
     regen_btn = st.button(
         "Regenerate article questions",
-        use_container_width=True,
+        key="regen_article_btn",
+        width="stretch",
         disabled=st.session_state["is_thinking"],
     )
     if regen_btn:
@@ -928,8 +1425,10 @@ if st.session_state.get("active_action"):
             if ok:
                 push_message("assistant", answer, citations=citations, not_found=False)
             else:
-                push_message("assistant", answer, citations=[], not_found=True)
-                st.session_state["ticket_prefill"] = {"question": q_norm, "citations": citations}
+                is_not_found = answer.strip() == "Not found in dataset."
+                push_message("assistant", answer, citations=[], not_found=is_not_found)
+                if is_not_found:
+                    st.session_state["ticket_prefill"] = {"question": q_norm, "citations": citations}
             st.session_state["last_question"] = q_norm
             st.session_state["last_citations"] = citations
             st.session_state["last_answer"] = answer
@@ -951,8 +1450,12 @@ def ticket_form(prefill: Optional[Dict]):
     desc_default = f"Question:\n{q_pref}\n\nWhat I expected:\n\nWhat happened:\n"
     details = st.text_area("Description (details)", value=(desc_default if q_pref else ""))
     col1, col2 = st.columns(2)
-    submit = col1.button("Submit ticket", use_container_width=True)
-    cancel = col2.button("Cancel", use_container_width=True)
+    submit = col1.button("Submit ticket", key="ticket_submit_btn", width="stretch")
+    cancel = col2.button("Cancel", key="ticket_cancel_btn", width="stretch")
+    close = st.button("Close", key="ticket_close_btn", width="stretch")
+    if close:
+        st.session_state["open_ticket_ui"] = False
+        st.rerun()
     if cancel:
         st.session_state["open_ticket_ui"] = False
         return
@@ -976,6 +1479,8 @@ def ticket_form(prefill: Optional[Dict]):
         else:
             st.success(f"Ticket created: Issue #{num}")
             st.session_state["open_ticket_ui"] = False
+            st.session_state["ticket_prefill"] = {"question": "", "citations": []}
+            st.rerun()
 
 if st.session_state.get("open_ticket_ui"):
     prefill = st.session_state.get("ticket_prefill") or {}

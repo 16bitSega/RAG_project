@@ -1,0 +1,12 @@
+{"query_id": "mcp-01", "question": "How does MCP implement authorization using OAuth 2.1 for servers?", "expected_topics": ["authorization", "understanding_authorization_in_mcp"]}
+{"query_id": "mcp-02", "question": "What are the MCP client-server architecture overview and core components?", "expected_topics": ["architecture_overview", "architecture"]}
+{"query_id": "mcp-03", "question": "How does the MCP connection lifecycle initialize and shut down?", "expected_topics": ["lifecycle"]}
+{"query_id": "mcp-04", "question": "What security best practices should MCP servers follow?", "expected_topics": ["security_best_practices"]}
+{"query_id": "mcp-05", "question": "Which transport protocols does MCP support such as stdio and Streamable HTTP?", "expected_topics": ["transports"]}
+{"query_id": "mcp-06", "question": "How does request cancellation work in MCP utilities?", "expected_topics": ["cancellation"]}
+{"query_id": "mcp-07", "question": "How does MCP report progress notifications for long-running operations?", "expected_topics": ["progress"]}
+{"query_id": "mcp-08", "question": "How does MCP elicitation allow servers to request additional information from users?", "expected_topics": ["elicitation"]}
+{"query_id": "mcp-09", "question": "How do roots define filesystem boundaries exposed by an MCP client?", "expected_topics": ["roots"]}
+{"query_id": "mcp-10", "question": "How does MCP sampling let a server request LLM completions through the client?", "expected_topics": ["sampling"]}
+{"query_id": "mcp-11", "question": "How are server tools discovered and invoked in MCP?", "expected_topics": ["tools"]}
+{"query_id": "mcp-12", "question": "How does cursor-based pagination work for MCP list endpoints?", "expected_topics": ["pagination"]}

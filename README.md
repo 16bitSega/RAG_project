@@ -1,171 +1,139 @@
 ---
 title: Agentic RAG (Agentic DP + AIMA + MCP)
-author: O.O
+author: Oleksii Obolonskyi
 sdk: streamlit
 app_file: app.py
 ---
 
-# Agentic RAG (FAISS + SentenceTransformers + Local LLM)
+# Agentic RAG: Knowledge Retrieval & Offline Evaluation System
 
-A Streamlit UI that answers questions over a local RAG corpus with a retrieval-only baseline.
-It indexes chunk files with FAISS and retrieves across:
-- Agentic Design Patterns (doc_id: `agentic_design_patterns`)
-- AIMA (doc_id: `aima`)
-- MCP markdowns (doc_id prefix: `mcp::`)
-- Articles (doc_id prefix: `article::`)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Hugging%20Face%20Space-yellow)](https://huggingface.co/spaces/16bitSega/Agentic_RAG)
+[![CI](https://github.com/16bitSega/RAG_project/actions/workflows/ci.yml/badge.svg)](https://github.com/16bitSega/RAG_project/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue)](https://www.python.org/)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-green)](LICENSE)
 
+An end-to-end Retrieval-Augmented Generation (RAG) system combining dual FAISS vector indexes, SentenceTransformers embeddings, token-aware context budgeting, dual LLM backends (Hugging Face Router and local Ollama), automated offline retrieval evaluation, and CI quality gates.
 
-## Preview without local installation is available at the:
-https://huggingface.co/spaces/16bitSega/Agentic_RAG
+**Live Interactive Preview (no local install required):** [huggingface.co/spaces/16bitSega/Agentic_RAG](https://huggingface.co/spaces/16bitSega/Agentic_RAG)
 
+---
 
-## Quick start (local)
+## Architecture
 
-### 0) Prerequisites
+```mermaid
+flowchart LR
+    A["Sources: PDFs, MCP Spec Markdowns, Web Articles"] --> B["Ingestion & Normalization (scripts/)"]
+    B --> C["Merged Chunks JSONL + SHA-256 Manifests"]
+    C --> D["Dual FAISS Vector Indexes (Books/MCP + Articles) + Persistent Disk Cache"]
+    Q["User Query"] --> E["SentenceTransformers Embeddings + Per-Doc Diversity Cap"]
+    D --> E
+    E --> F["Token-Aware Context Packer (max_context_tokens)"]
+    F --> G["Dual LLM Backend: HF Router (OpenAI Client) or Local Ollama"]
+    G --> H["Cited Answer + GitHub Support Ticket Fallback"]
+    C --> I["Offline Retrieval Eval Harness (evals/retrieval_eval.py) + CI Gate"]
+```
 
-- Python 3.11+
-- A local LLM server (Ollama recommended)
-- Network access for article ingestion and MCP refresh scripts
+---
 
-### 1) Create venv and install deps
+## Key Engineering & AI QA Highlights
 
-macOS:
+- **Dual-Store Vector Retrieval (`app.py`):** Indexes long-form technical books/MCP specification markdowns separately from web articles using normalized `SentenceTransformers` embeddings (`all-MiniLM-L6-v2` with automatic fallback to `paraphrase-MiniLM-L3-v2` and exponential retry backoff on Hub outages).
+- **Persistent FAISS Caching with Manifest Fingerprinting:** Persists compiled FAISS indexes across restarts (local `data/cache/` or `/data/rag_cache` on Hugging Face Spaces) and rebuilds automatically only when chunk or manifest fingerprints change.
+- **Token-Aware Context Packing & Source Grounding:** Enforces configurable context budgets (`RAG_MAX_CONTEXT_TOKENS`), per-document diversity caps (`per_doc_cap=3`), overlap filtering, inline source citations (`[B#]` / `[A#]`), and an explicit "not found" fallback with integrated GitHub Issue escalation.
+- **Dual LLM Backend Support:** Runs against cloud models via the OpenAI-compatible Hugging Face Router (`Qwen2.5-7B-Instruct`, `Mistral-7B`, `Gemma-2-9B`) or 100% locally via Ollama (`llama3.2:1b` or any local tag).
+- **Automated Offline Retrieval Evaluation (`evals/retrieval_eval.py`):** Reproducible benchmark suite over 12 grounded Model Context Protocol (MCP 2025-11-25) queries (`evals/golden_queries.jsonl`), tracking Hit@K, Recall@K, MRR, and p50/p95 retrieval latency with a configurable CI quality gate (`--min-hit-rate`).
+- **Automated Unit Testing & CI (`.github/workflows/ci.yml`):** Self-contained Arrange-Act-Assert `unittest`/`pytest` suite (`tests/test_rag_pipeline.py`) covering text normalization, overlap chunking, schema validation, manifest deduplication, and retrieval evaluation metrics.
+
+---
+
+## Verified Offline Retrieval Benchmark (MCP Corpus)
+
+Reproducible locally or in CI via `make eval` (`python3 evals/retrieval_eval.py`) against the curated `mcp/` specification corpus and 12 golden queries in `evals/golden_queries.jsonl`:
+
+| Setting | Queries | Hit@K | Mean Recall@K | MRR | p50 Latency | p95 Latency |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Top-K = 3 (CI Gate >= 85%)** | 12 | **100.00%** | **100.00%** | **0.9028** | 0.07 ms | 0.17 ms |
+| **Top-K = 1 (Strict Rank-1)** | 12 | **83.33%** | **75.00%** | **0.8333** | 0.07 ms | 0.14 ms |
+
+---
+
+## Quick Start
+
+### 1. Environment Setup
 
 ```bash
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements.txt -r requirements-dev.txt
 ```
 
-Windows (PowerShell):
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-```
-
-Windows (CMD):
-
-```bat
-python -m venv .venv
-.\.venv\Scripts\activate.bat
-pip install -r requirements.txt
-```
-
-### 2) Install Ollama and pull a model
-
-macOS (Homebrew):
+### 2. Run Automated Tests & Retrieval Evaluation Gate
 
 ```bash
-brew install ollama
-ollama serve
+make test
+make eval
+```
+
+### 3. Configure an LLM Backend
+
+See `env.example` for all supported variables.
+
+**Option A - Hugging Face Router (Cloud):**
+```bash
+export RAG_LLM_BACKEND=hf-router
+export HF_TOKEN=hf_your_token_here
+export RAG_HF_MODEL=Qwen/Qwen2.5-7B-Instruct-1M:featherless-ai
+```
+
+**Option B - Local Ollama (Offline):**
+```bash
 ollama pull llama3.2:1b
-```
-
-Windows:
-
-1. Download and install Ollama from `https://ollama.com/download`.
-2. Start Ollama, then run:
-
-```powershell
-ollama pull llama3.2:1b
-```
-
-The app uses:
-- `RAG_OLLAMA_URL` (default `http://localhost:11434`)
-- `RAG_OLLAMA_MODEL` (default `llama3.2:1b`)
-
-### 3) Prepare sources
-
-- Books: drop PDFs into `data/raw_pdfs/` and add entries to `sources.json`
-- Articles: edit `sources_articles.json` (list of `{id,type,url,publisher}`)
-- MCP docs (optional): `bash scripts/refresh_mcp.sh` (downloads the latest snapshot)
-
-### 4) Build datasets
-
-Recommended one-command rebuild:
-
-```bash
-make rebuild
-```
-
-Outputs to `data/normalized/`:
-- `chunks_books.jsonl` + `manifest_books.json`
-- `chunks_articles.jsonl` + `manifest_articles.json`
-- `chunks.jsonl` + `manifest.json` (merged)
-
-### 5) Run the app
-
-```bash
-streamlit run app.py
-```
-
-Open `http://localhost:8501` and keep `ollama serve` running. On first run, the app builds FAISS indexes:
-- `data/normalized/index_books.faiss`
-- `data/normalized/index_articles.faiss`
-
-## Configuration
-
-You can override defaults via environment variables:
-
-```bash
-export RAG_BOOK_CHUNKS_PATH=data/normalized/chunks_books.jsonl
-export RAG_ARTICLE_CHUNKS_PATH=data/normalized/chunks_articles.jsonl
-export RAG_BOOK_INDEX_PATH=data/normalized/index_books.faiss
-export RAG_ARTICLE_INDEX_PATH=data/normalized/index_articles.faiss
-export RAG_BOOK_MANIFEST_PATH=data/normalized/manifest_books.json
-export RAG_ARTICLE_MANIFEST_PATH=data/normalized/manifest_articles.json
-export RAG_EMBED_MODEL=sentence-transformers/all-MiniLM-L6-v2
+export RAG_LLM_BACKEND=ollama
 export RAG_OLLAMA_URL=http://localhost:11434
 export RAG_OLLAMA_MODEL=llama3.2:1b
-export RAG_OUT_DIR=data/normalized
-export RAG_ARTICLE_SOURCES=sources_articles.json
 ```
 
-## Common maintenance tasks
-
-### Add new books (PDFs)
-
-1. Add PDFs to `data/raw_pdfs/`
-2. Update `sources.json`
-3. Run `make rebuild`
-4. (Optional) `make clean-index`
-5. `streamlit run app.py`
-
-### Add new articles
-
-1. Update `sources_articles.json`
-2. Run `make rebuild`
-3. (Optional) `make clean-index`
-4. `streamlit run app.py`
-
-### Rebuild indexes only
+### 4. Build Dataset & Launch Streamlit UI
 
 ```bash
-make clean-index
+# Drop PDFs into data/raw_pdfs/ (matching sources.json) and/or update sources_articles.json
+make rebuild
+make run
 ```
 
-## Scripts and commands reference
+Open `http://localhost:8501`. On first launch, FAISS indexes are built and cached under `data/cache/`.
 
-- `app.py` - Streamlit UI; loads chunk files and builds/loads FAISS indexes.
-- `scripts/normalize_all.py` - Parse PDFs and MCP markdowns into `chunks_books.jsonl` and `manifest_books.json`.
-- `scripts/ingest_articles.py` - Fetch URLs from `sources_articles.json` and write `chunks_articles.jsonl` and `manifest_articles.json` plus `articles_ingest_report.json`.
-- `scripts/merge_chunks.py` - Merge multiple chunk files and manifests; emits `chunks.jsonl`, `manifest.json`, and `merge_report.json`.
-- `scripts/rebuild_all.sh` - Run normalize, ingest, and merge in order (same as `make rebuild`).
-- `scripts/refresh_mcp.sh` - Download `llms-full.txt` and regenerate MCP markdowns in `mcp/`.
-- `scripts/split_mcp.py` - Split a single MCP snapshot text file into topic markdown files.
-- `refresh_mcp.sh` - Convenience wrapper for `scripts/refresh_mcp.sh`.
-- `normalize_all.py`, `ingest_articles.py`, `merge_chunks.py`, `split_mcp.py` - Convenience wrappers for the `scripts/` versions.
-- `Makefile` - `make install`, `make rebuild`, `make clean-index`, `make run`.
-- `build_kb.py` - Legacy entry point referencing a removed `src/` package; not used by the current app.
+---
 
-## License
+## Repository Layout
 
-Apache License 2.0. See `LICENSE`.
+```text
+RAG_project/
+├── app.py                        # Streamlit UI, FAISS persistence, token budgeting, dual LLM router
+├── build_kb.py                   # CLI wrapper invoking the deterministic rebuild pipeline
+├── evals/
+│   ├── golden_queries.jsonl      # 12 grounded MCP specification benchmark queries
+│   └── retrieval_eval.py         # Offline BM25 baseline evaluator (Hit@K, Recall@K, MRR, CI gate)
+├── tests/
+│   └── test_rag_pipeline.py      # Isolated Arrange-Act-Assert unit tests for ingestion & evals
+├── scripts/
+│   ├── normalize_all.py          # PDF & MCP markdown extraction, cleaning, overlap chunking
+│   ├── ingest_articles.py        # Web article readability extraction & chunking
+│   ├── merge_chunks.py           # Schema-validated JSONL & manifest merger with duplicate guard
+│   ├── refresh_mcp.sh            # Fetches latest MCP llms-full.txt snapshot
+│   ├── split_mcp.py              # Splits MCP snapshot into topic markdown files
+│   └── rebuild_all.sh            # End-to-end dataset rebuild script
+├── mcp/                          # Curated MCP 2025-11-25 specification markdown corpus
+├── docs/BUILD.md                 # Deterministic dataset rebuild guide
+├── .github/workflows/ci.yml      # GitHub Actions CI (compile check, pytest, eval gate)
+├── Makefile                      # install, rebuild, clean-index, test, eval, run
+├── env.example                   # Environment variable template (no committed secrets)
+└── requirements.txt              # Runtime and ingestion dependencies
+```
 
-## Troubleshooting
+---
 
-- If you see `No chunks loaded`, ensure `data/normalized/*.jsonl` exists and has content.
-- If Ollama fails, verify `ollama serve` is running and the model name exists.
-- If article ingestion skips sources, check `data/normalized/articles_ingest_report.json`.
+## Author & License
+
+Built and maintained by **Oleksii Obolonskyi** ([LinkedIn](https://www.linkedin.com/in/qa-ai/) | [GitHub](https://github.com/16bitSega)).  
+Licensed under the Apache License 2.0. See [LICENSE](LICENSE).

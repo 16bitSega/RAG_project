@@ -1,28 +1,23 @@
+"""CLI entrypoint to rebuild normalized chunks and merged manifests."""
+
 from __future__ import annotations
 
-import argparse
+import subprocess
+import sys
 from pathlib import Path
 
-from src.config import get_settings
-from src.rag.index import build_or_refresh_index
+ROOT_DIR = Path(__file__).resolve().parent
+REBUILD_SCRIPT = ROOT_DIR / "scripts" / "rebuild_all.sh"
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--chunks", default=None, help="Path to chunks.jsonl")
-    args = parser.parse_args()
-
-    settings = get_settings()
-    chunks = Path(args.chunks) if args.chunks else settings.normalized_chunks_path
-
-    stats = build_or_refresh_index(
-        chunks_jsonl=chunks,
-        chroma_dir=settings.chroma_dir,
-        collection_name=settings.chroma_collection,
-        embedding_model=settings.embedding_model,
-    )
-    print(stats)
+def main() -> int:
+    """Invoke the deterministic dataset normalization and merge pipeline."""
+    if not REBUILD_SCRIPT.exists():
+        print(f"Missing rebuild script: {REBUILD_SCRIPT}", file=sys.stderr)
+        return 1
+    completed = subprocess.run(["bash", str(REBUILD_SCRIPT)], cwd=ROOT_DIR, check=False)
+    return completed.returncode
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
